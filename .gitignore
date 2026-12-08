@@ -1,0 +1,27 @@
+# 编译产物与可执行文件
+*.exe
+*.out
+bin/
+dist/
+
+# 实验二大规模数据文件与运行时持久化文件（避免 3.5GB 文件进入 Git）
+*.csv
+*.dat
+*.idx
+*.wal
+*.tmp
+*.bak
+data/
+
+# 本地个人隐私配置（真实学号与姓名水印）
+*.local.json
+
+# 课程文档与参考资料（仅本地保留，不上传仓库）
+*.pdf
+*.PDF
+
+# IDE 与操作系统临时文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,22 @@
+# 跨平台（Windows / macOS / Linux）换行符统一规范
+# 所有文本源码在仓库与工作区统一使用 LF，避免 Windows 与 Mac 切换时出现满屏换行符冲突
+* text=auto eol=lf
+
+# Go 源码与脚本强制 LF
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+Makefile text eol=lf
+
+# Windows 专属脚本保持 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件禁止换行符转换
+*.pdf binary
+*.png binary
+*.jpg binary
