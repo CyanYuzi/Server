@@ -16,6 +16,7 @@ var (
 	ErrAccountExists     = errors.New("account: account already exists")
 	ErrInsufficientFunds = errors.New("account: insufficient funds")
 	ErrSameAccount       = errors.New("account: cannot transfer to the same account")
+	ErrInvalidRate       = errors.New("account: interest rate must be positive")
 )
 
 // Account 表示单个资金账户。
@@ -61,6 +62,21 @@ func (a *Account) Withdraw(amount int64) (int64, error) {
 	}
 	a.balance -= amount
 	return a.balance, nil
+}
+
+// ApplyInterest 按万分比基点（rateBps，如 250 代表 2.50%）原子计算并发放利息。
+// 返回本次发放的利息（分）与更新后的余额（分）。
+func (a *Account) ApplyInterest(rateBps int64) (int64, int64, error) {
+	if rateBps <= 0 {
+		return 0, 0, ErrInvalidRate
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	interest := (a.balance * rateBps) / 10000
+	a.balance += interest
+	return interest, a.balance, nil
 }
 
 // accountShard 是单个分片桶，拥有独立的读写锁和 map。
@@ -210,4 +226,13 @@ func (s *Store) Transfer(fromID, toID uint32, amount int64) error {
 		toAcc.balance += amount
 		return nil
 	}
+}
+
+// ApplyInterest 对指定账户按万分比利率（rateBps）原子计息并入账。
+func (s *Store) ApplyInterest(id uint32, rateBps int64) (int64, int64, error) {
+	acc, err := s.Get(id)
+	if err != nil {
+		return 0, 0, err
+	}
+	return acc.ApplyInterest(rateBps)
 }

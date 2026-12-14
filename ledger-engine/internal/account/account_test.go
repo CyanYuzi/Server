@@ -240,3 +240,19 @@ func TestConcurrentCrossTransferNoDeadlock(t *testing.T) {
 		t.Fatalf("money conservation violated! expected=%d, got=%d", expectedTotal, totalBalance)
 	}
 }
+
+// TestApplyInterest 验证按万分比利率原子计息。
+func TestApplyInterest(t *testing.T) {
+	store := NewStore()
+	_, _ = store.CreateAccount(2001, 100_000) // 1000.00 元
+
+	// 利率 250 bps (2.50%) -> 利息应为 25.00 元 (2500 分)，新余额 1025.00 元 (102500 分)
+	interest, newBal, err := store.ApplyInterest(2001, 250)
+	if err != nil {
+		t.Fatalf("ApplyInterest failed: %v", err)
+	}
+	if interest != 2500 || newBal != 102_500 {
+		t.Fatalf("expected interest=2500 newBal=102500, got interest=%d newBal=%d", interest, newBal)
+	}
+}
+
