@@ -1,0 +1,213 @@
+package account
+
+import (
+	"errors"
+	"sync"
+)
+
+// shardCount 定义分段锁的分片桶数量。
+// 选 256（2 的幂）可以用位运算 id & 255 代替取模 id % 256，更快且锁冲突降为原来的 1/256。
+const shardCount = 256
+
+var (
+	ErrInvalidAmount     = errors.New("account: amount must be positive")
+	ErrNegativeInitial   = errors.New("account: initial balance cannot be negative")
+	ErrAccountNotFound   = errors.New("account: account not found")
+	ErrAccountExists     = errors.New("account: account already exists")
+	ErrInsufficientFunds = errors.New("account: insufficient funds")
+	ErrSameAccount       = errors.New("account: cannot transfer to the same account")
+)
+
+// Account 表示单个资金账户。
+// balance 字段首字母小写（包外不可见），强制所有读写都必须经过带锁的方法，杜绝裸改余额。
+type Account struct {
+	ID      uint32
+	mu      sync.Mutex
+	balance int64
+}
+
+// Balance 安全读取当前账户余额。
+func (a *Account) Balance() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.balance
+}
+
+// Deposit 向当前账户存入指定金额（单位：分），返回存款后的最新余额。
+func (a *Account) Deposit(amount int64) (int64, error) {
+	if amount <= 0 {
+		return 0, ErrInvalidAmount
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.balance += amount
+	return a.balance, nil
+}
+
+// Withdraw 从当前账户取出指定金额（单位：分），返回取款后的最新余额。
+// “检查余额 + 扣减余额”被同一把互斥锁包裹，防止高并发超扣透支。
+func (a *Account) Withdraw(amount int64) (int64, error) {
+	if amount <= 0 {
+		return 0, ErrInvalidAmount
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.balance < amount {
+		return a.balance, ErrInsufficientFunds
+	}
+	a.balance -= amount
+	return a.balance, nil
+}
+
+// accountShard 是单个分片桶，拥有独立的读写锁和 map。
+type accountShard struct {
+	mu       sync.RWMutex
+	accounts map[uint32]*Account
+}
+
+// Store 管理全量内存账户，采用“256 分片读写锁 + 账户独立互斥锁”双层细粒度锁设计。
+type Store struct {
+	shards [shardCount]accountShard
+}
+
+// NewStore 初始化包含 256 个分片桶的账户存储。
+func NewStore() *Store {
+	s := &Store{}
+	for i := 0; i < shardCount; i++ {
+		s.shards[i].accounts = make(map[uint32]*Account)
+	}
+	return s
+}
+
+// getShard 根据账户 ID 定位所属分片桶。
+// 因为 shardCount = 256 = 2^8，id & (shardCount - 1) 等价于 id % 256。
+func (s *Store) getShard(id uint32) *accountShard {
+	return &s.shards[id&(shardCount-1)]
+}
+
+// CreateAccount 显式创建新账户并设置初始余额。若账户已存在则返回 ErrAccountExists。
+func (s *Store) CreateAccount(id uint32, initialBalance int64) (*Account, error) {
+	if initialBalance < 0 {
+		return nil, ErrNegativeInitial
+	}
+
+	shard := s.getShard(id)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if _, exists := shard.accounts[id]; exists {
+		return nil, ErrAccountExists
+	}
+
+	acc := &Account{
+		ID:      id,
+		balance: initialBalance,
+	}
+	shard.accounts[id] = acc
+	return acc, nil
+}
+
+// GetOrCreate 获取账户指针；若不存在则自动以 0 余额开户（使用经典的“双重检查锁”优化）。
+func (s *Store) GetOrCreate(id uint32) *Account {
+	shard := s.getShard(id)
+
+	// 1. 快路径：先加读锁查找（绝大多数请求走这里，多协程可并发读）
+	shard.mu.RLock()
+	acc, ok := shard.accounts[id]
+	shard.mu.RUnlock()
+	if ok {
+		return acc
+	}
+
+	// 2. 慢路径：没找到，升级为写锁准备开户
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	// 双重检查（Double-Check）：防止在刚松开读锁、还没抢到写锁的空隙里，别的协程已经创建了该账户
+	if acc, ok = shard.accounts[id]; ok {
+		return acc
+	}
+
+	acc = &Account{ID: id}
+	shard.accounts[id] = acc
+	return acc
+}
+
+// Get 查询已存在的账户指针。只加分片读锁，拿到指针后立即释放分片锁。
+func (s *Store) Get(id uint32) (*Account, error) {
+	shard := s.getShard(id)
+	shard.mu.RLock()
+	acc, ok := shard.accounts[id]
+	shard.mu.RUnlock()
+
+	if !ok {
+		return nil, ErrAccountNotFound
+	}
+	return acc, nil
+}
+
+// GetBalance 查询指定账户余额。
+func (s *Store) GetBalance(id uint32) (int64, error) {
+	acc, err := s.Get(id)
+	if err != nil {
+		return 0, err
+	}
+	return acc.Balance(), nil
+}
+
+// Deposit 对已存在账户执行存款。
+// 注意锁的作用域：getShard 的读锁在 s.Get() 返回时就已经释放了，接下来只锁该账户自身。
+func (s *Store) Deposit(id uint32, amount int64) (int64, error) {
+	acc, err := s.Get(id)
+	if err != nil {
+		return 0, err
+	}
+	return acc.Deposit(amount)
+}
+
+// Withdraw 对已存在账户执行取款。
+func (s *Store) Withdraw(id uint32, amount int64) (int64, error) {
+	acc, err := s.Get(id)
+	if err != nil {
+		return 0, err
+	}
+	return acc.Withdraw(amount)
+}
+
+// Transfer 将 amount（单位：分）从 fromID 原子转账到 toID。
+func (s *Store) Transfer(fromID, toID uint32, amount int64) error {
+	if amount <= 0 {
+		return ErrInvalidAmount
+	}
+	fromAcc, err := s.Get(fromID)
+	if err != nil {
+		return err
+	}
+	toAcc, err := s.Get(toID)
+	if err != nil {
+		return err
+	}
+	if fromID == toID {
+		return ErrSameAccount
+	}
+	if fromID < toAcc.ID {
+		fromAcc.mu.Lock()
+		toAcc.mu.Lock()
+	} else {
+		toAcc.mu.Lock()
+		fromAcc.mu.Lock()
+	}
+	defer fromAcc.mu.Unlock()
+	defer toAcc.mu.Unlock()
+	if fromAcc.balance < amount {
+		return ErrInsufficientFunds
+	} else {
+		fromAcc.balance -= amount
+		toAcc.balance += amount
+		return nil
+	}
+}
