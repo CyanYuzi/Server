@@ -2,6 +2,7 @@ package account
 
 import (
 	"errors"
+	"sort"
 	"sync"
 )
 
@@ -196,21 +197,29 @@ func (s *Store) Withdraw(id uint32, amount int64) (int64, error) {
 
 // Transfer 将 amount（单位：分）从 fromID 原子转账到 toID。
 func (s *Store) Transfer(fromID, toID uint32, amount int64) error {
+	_, _, err := s.TransferWithBalances(fromID, toID, amount)
+	return err
+}
+
+// TransferWithBalances 原子执行跨账户转账，并在同一临界区内返回转账后双方的最新余额。
+func (s *Store) TransferWithBalances(fromID, toID uint32, amount int64) (fromBal int64, toBal int64, err error) {
 	if amount <= 0 {
-		return ErrInvalidAmount
+		return 0, 0, ErrInvalidAmount
 	}
+	if fromID == toID {
+		return 0, 0, ErrSameAccount
+	}
+
 	fromAcc, err := s.Get(fromID)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	toAcc, err := s.Get(toID)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
-	if fromID == toID {
-		return ErrSameAccount
-	}
-	if fromID < toAcc.ID {
+
+	if fromID < toID {
 		fromAcc.mu.Lock()
 		toAcc.mu.Lock()
 	} else {
@@ -219,13 +228,46 @@ func (s *Store) Transfer(fromID, toID uint32, amount int64) error {
 	}
 	defer fromAcc.mu.Unlock()
 	defer toAcc.mu.Unlock()
+
 	if fromAcc.balance < amount {
-		return ErrInsufficientFunds
-	} else {
-		fromAcc.balance -= amount
-		toAcc.balance += amount
-		return nil
+		return fromAcc.balance, toAcc.balance, ErrInsufficientFunds
 	}
+	fromAcc.balance -= amount
+	toAcc.balance += amount
+	return fromAcc.balance, toAcc.balance, nil
+}
+
+// SampleIDs 返回最多 n 个已存在的账户 ID（按升序排列，便于批处理发工资/计息稳定复现）。
+// 若 n <= 0 或超过现有账户总数，则返回全部账户 ID。
+func (s *Store) SampleIDs(n int) []uint32 {
+	var ids []uint32
+	for i := 0; i < shardCount; i++ {
+		shard := &s.shards[i]
+		shard.mu.RLock()
+		for id := range shard.accounts {
+			ids = append(ids, id)
+		}
+		shard.mu.RUnlock()
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if n > 0 && len(ids) > n {
+		return ids[:n]
+	}
+	return ids
+}
+
+// TotalBalance 统计当前全库账户总数与总余额（用于状态监控与压测结束后的资金守恒对账）。
+func (s *Store) TotalBalance() (count int, total int64) {
+	for i := 0; i < shardCount; i++ {
+		shard := &s.shards[i]
+		shard.mu.RLock()
+		for _, acc := range shard.accounts {
+			count++
+			total += acc.Balance()
+		}
+		shard.mu.RUnlock()
+	}
+	return count, total
 }
 
 // ApplyInterest 对指定账户按万分比利率（rateBps）原子计息并入账。

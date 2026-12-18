@@ -256,3 +256,27 @@ func TestApplyInterest(t *testing.T) {
 	}
 }
 
+// TestSampleIDsAndTotalBalance 验证批量提取账户 ID、返回余额转账与全库资金统计。
+func TestSampleIDsAndTotalBalance(t *testing.T) {
+	store := NewStore()
+	_, _ = store.CreateAccount(30, 3000)
+	_, _ = store.CreateAccount(10, 1000)
+	_, _ = store.CreateAccount(20, 2000)
+
+	ids := store.SampleIDs(2)
+	if len(ids) != 2 || ids[0] != 10 || ids[1] != 20 {
+		t.Fatalf("unexpected SampleIDs(2): %v", ids)
+	}
+
+	fromBal, toBal, err := store.TransferWithBalances(30, 10, 500)
+	if err != nil || fromBal != 2500 || toBal != 1500 {
+		t.Fatalf("unexpected TransferWithBalances: from=%d to=%d err=%v", fromBal, toBal, err)
+	}
+
+	cnt, total := store.TotalBalance()
+	if cnt != 3 || total != 6000 {
+		t.Fatalf("expected count=3 total=6000, got count=%d total=%d", cnt, total)
+	}
+}
+
+

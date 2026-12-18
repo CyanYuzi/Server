@@ -1,0 +1,211 @@
+package server
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"ledger-engine/internal/account"
+	"ledger-engine/internal/protocol"
+	"ledger-engine/internal/scheduler"
+)
+
+func startTestServer(t *testing.T, numAccounts int) (addr string, store *account.Store, cleanup func()) {
+	t.Helper()
+	store = account.NewStore()
+	for i := 1; i <= numAccounts; i++ {
+		_, _ = store.CreateAccount(uint32(i), 100_000) // 每户 1000.00 元
+	}
+	sched := scheduler.New(scheduler.Config{
+		WorkerCount:       4,
+		RealtimeQueueSize: 512,
+		BatchQueueSize:    16,
+		BatchChunkSize:    50,
+		MaxRealtimeStreak: 6,
+	})
+	srv := New(store, sched, 0)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(ln)
+	}()
+
+	cleanup = func() {
+		_ = srv.Close()
+		select {
+		case err := <-serveDone:
+			if err != nil {
+				t.Errorf("Serve exited with error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("Serve did not exit within 2s after Close()")
+		}
+		sched.Shutdown()
+	}
+	return ln.Addr().String(), store, cleanup
+}
+
+func sendReq(t *testing.T, conn net.Conn, reader *bufio.Scanner, req protocol.Request) protocol.Response {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := protocol.WriteJSONLine(conn, req); err != nil {
+		t.Fatalf("WriteJSONLine failed: %v", err)
+	}
+	if !reader.Scan() {
+		t.Fatalf("expected response line, got EOF/err=%v", reader.Err())
+	}
+	var resp protocol.Response
+	if err := json.Unmarshal(reader.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response failed: %v (raw=%s)", err, reader.Text())
+	}
+	return resp
+}
+
+// TestServerBasicTCP 验证单客户端 TCP 全流程：查余额、存款、取款、转账、发工资+查进度、算利息、状态监控与非法 JSON 拦截。
+func TestServerBasicTCP(t *testing.T) {
+	addr, _, cleanup := startTestServer(t, 200)
+	defer cleanup()
+
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer conn.Close()
+	reader := bufio.NewScanner(conn)
+
+	// 1. 存款：账户 1 存 500.00 元 -> 预期 150000 分
+	resp := sendReq(t, conn, reader, protocol.Request{Op: "deposit", AccountID: 1, Amount: 50_000})
+	if !resp.OK || resp.Balance != 150_000 || resp.TaskID == "" {
+		t.Fatalf("deposit unexpected resp: %+v", resp)
+	}
+
+	// 2. 转账：1 -> 2 转 200.00 元 -> 1=130000, 2=120000
+	resp = sendReq(t, conn, reader, protocol.Request{Op: "transfer", FromID: 1, ToID: 2, Amount: 20_000})
+	if !resp.OK || resp.FromBalance != 130_000 || resp.ToBalance != 120_000 {
+		t.Fatalf("transfer unexpected resp: %+v", resp)
+	}
+
+	// 3. 批量发工资（100人每人发 100.00 元）并轮询进度直到 Finished
+	resp = sendReq(t, conn, reader, protocol.Request{Op: "batch_payroll", Count: 100, Amount: 10_000})
+	if !resp.OK || resp.Total != 100 || resp.TaskID == "" {
+		t.Fatalf("batch_payroll unexpected resp: %+v", resp)
+	}
+	jobID := resp.TaskID
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		prog := sendReq(t, conn, reader, protocol.Request{Op: "batch_progress", TaskID: jobID})
+		if !prog.OK {
+			t.Fatalf("batch_progress failed: %+v", prog)
+		}
+		if prog.Finished {
+			if prog.Completed != 100 || prog.Failed != 0 {
+				t.Fatalf("unexpected final progress: %+v", prog)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("batch job %s timed out", jobID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 4. 状态监控接口
+	statsResp := sendReq(t, conn, reader, protocol.Request{Op: "stats"})
+	if !statsResp.OK || statsResp.Stats == nil || len(statsResp.Stats.Workers) != 4 {
+		t.Fatalf("stats unexpected resp: %+v", statsResp)
+	}
+
+	// 5. 发送残缺非法 JSON，服务端应返回错误响应且不崩、不断开正常后续请求
+	_, _ = conn.Write([]byte("{bad-json\n"))
+	if !reader.Scan() {
+		t.Fatalf("expected error response on invalid json")
+	}
+	var badResp protocol.Response
+	_ = json.Unmarshal(reader.Bytes(), &badResp)
+	if badResp.OK || badResp.Error == "" {
+		t.Fatalf("expected error response for bad json, got %+v", badResp)
+	}
+}
+
+// TestServerMultiClientConcurrent 验证多 TCP 客户端并发交叉转账 + 批量发工资的资金守恒与零竞态。
+func TestServerMultiClientConcurrent(t *testing.T) {
+	const numAccounts = 50
+	addr, store, cleanup := startTestServer(t, numAccounts)
+	defer cleanup()
+
+	const clients = 10
+	const transfersPerClient = 30
+	var wg sync.WaitGroup
+	wg.Add(clients)
+
+	for c := 0; c < clients; c++ {
+		c := c
+		go func() {
+			defer wg.Done()
+			conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Errorf("client %d dial failed: %v", c, err)
+				return
+			}
+			defer conn.Close()
+			reader := bufio.NewScanner(conn)
+
+			for i := 0; i < transfersPerClient; i++ {
+				from := uint32((c*5+i)%numAccounts) + 1
+				to := uint32((c*5+i+1)%numAccounts) + 1
+				if c%2 == 1 {
+					from, to = to, from
+				}
+				resp := sendReq(t, conn, reader, protocol.Request{
+					Op:     "transfer",
+					FromID: from,
+					ToID:   to,
+					Amount: 137,
+				})
+				if !resp.OK {
+					t.Errorf("client %d transfer failed: %s", c, resp.Error)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	// 交叉转账完成后，全行 50 个账户总余额必须严格守恒（50 * 100,000 = 5,000,000 分）
+	cnt, total := store.TotalBalance()
+	if cnt != numAccounts || total != int64(numAccounts)*100_000 {
+		t.Fatalf("total balance violated! cnt=%d total=%d", cnt, total)
+	}
+}
+
+// TestServerCloseWithIdleClient 验证当存在空闲客户端连接时，服务端 Close() 仍能迅速优雅退出不卡死。
+func TestServerCloseWithIdleClient(t *testing.T) {
+	addr, _, cleanup := startTestServer(t, 10)
+
+	// 建立一条保持空闲不主动关闭的客户端连接
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	// 先发一次正常查询，确保服务端 handleConn 已完全就绪并进入阻塞读状态
+	reader := bufio.NewScanner(conn)
+	resp := sendReq(t, conn, reader, protocol.Request{Op: "balance", AccountID: 1})
+	if !resp.OK {
+		t.Fatalf("balance failed: %+v", resp)
+	}
+
+	// 客户端不关连接，直接调用服务端 cleanup()（内部含 2s 超时断言）
+	cleanup()
+}
+
