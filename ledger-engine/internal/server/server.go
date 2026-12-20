@@ -8,14 +8,25 @@ import (
 	"sync"
 	"time"
 
-	"ledger-engine/internal/account"
 	"ledger-engine/internal/protocol"
 	"ledger-engine/internal/scheduler"
 )
 
+// LedgerStore 抽象账本存储引擎接口：
+// 既可接入实验一的高并发内存分片账本（*account.Store），也可无缝接入实验二的亿级磁盘引擎（*storage.DiskStore）。
+type LedgerStore interface {
+	GetBalance(id uint32) (int64, error)
+	Deposit(id uint32, amount int64) (int64, error)
+	Withdraw(id uint32, amount int64) (int64, error)
+	TransferWithBalances(fromID, toID uint32, amount int64) (fromBal int64, toBal int64, err error)
+	ApplyInterest(id uint32, rateBps int64) (interest int64, newBalance int64, err error)
+	SampleIDs(n int) []uint32
+	TotalBalance() (count int, total int64)
+}
+
 // Server 是面向多用户客户端的原生 TCP 接入网关（业务路由见 handlers.go）。
 type Server struct {
-	store      *account.Store
+	store      LedgerStore
 	sched      *scheduler.Scheduler
 	batchDelay time.Duration // 演示抢占时的可选单笔延迟（压测时为 0）
 
@@ -29,7 +40,7 @@ type Server struct {
 }
 
 // New 创建 TCP 服务端实例。
-func New(store *account.Store, sched *scheduler.Scheduler, batchDelay time.Duration) *Server {
+func New(store LedgerStore, sched *scheduler.Scheduler, batchDelay time.Duration) *Server {
 	return &Server{
 		store:      store,
 		sched:      sched,

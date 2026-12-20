@@ -34,6 +34,7 @@ func main() {
 	datPath := flag.String("dat", "data/accounts.dat", "归并输出的 16 字节定长数据文件路径")
 	buckets := flag.Int("buckets", 64, "外部归并分桶数量")
 	lookupID := flag.Uint("lookup", 0, "若指定 >0，使用稀疏索引 + LRU Buffer Pool 查询 -dat 中指定账户并测速")
+	lab2 := flag.Bool("lab2", false, "运行实验二第 12~15 页指定 3 组转账、不存在账户拦截与重启持久化测速报告")
 	flag.Parse()
 
 	wm := config.LoadWatermark("configs/watermark.local.json")
@@ -42,6 +43,10 @@ func main() {
 	fmt.Println("  ", wm.BannerLine())
 	fmt.Println("===============================================================")
 
+	if *lab2 {
+		runLab2Suite(*datPath)
+		return
+	}
 	if *lookupID > 0 {
 		runIndexedLookup(*datPath, uint32(*lookupID))
 		return
@@ -193,4 +198,92 @@ func runIndexedLookup(datPath string, targetID uint32) {
 
 	st := bp.Stats()
 	fmt.Printf("[缓冲池统计] Hits=%d | Misses=%d | HitRate=%.1f%%\n", st.Hits, st.Misses, st.HitRate()*100)
+}
+
+// runLab2Suite 执行实验二指导书第 12~15 页指定的 3 组转账、不存在账户查询与重启持久化验收测试。
+func runLab2Suite(datPath string) {
+	tOpen := time.Now()
+	ds, err := storage.OpenDiskStore(storage.DiskStoreConfig{
+		DataPath:        datPath,
+		BufferPoolPages: 4096,
+		SyncWAL:         true,
+		WriteThrough:    true,
+	})
+	openElapsed := time.Since(tOpen)
+	if err != nil {
+		fmt.Printf("[打开失败] %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("[1. 建立稀疏索引] 文件=%s | 账户数=%d | 4KB页=%d | 索引内存=%.2f KB | 耗时=%v\n",
+		datPath, ds.Index().TotalRecords(), ds.Index().NumPages(),
+		float64(ds.Index().MemoryBytes())/1024.0, openElapsed.Round(time.Microsecond))
+
+	// 指导书第 12 页指定的 3 组转账（单位换算为分）
+	transfers := []struct {
+		from, to uint32
+		yuan     int64
+	}{
+		{1179572757, 2045514596, 100},
+		{2064098435, 2119601595, 200},
+		{2011199898, 2085939837, 300},
+	}
+
+	fmt.Println("[2. 指定三次转账测速（含索引定位 + LRU缓存 + WAL fsync + 定长页持久化）]")
+	expectedAfter := make(map[uint32]int64, 6)
+	for i, tx := range transfers {
+		beforeFrom, _ := ds.GetBalance(tx.from)
+		beforeTo, _ := ds.GetBalance(tx.to)
+
+		t0 := time.Now()
+		afterFrom, afterTo, err := ds.TransferWithBalances(tx.from, tx.to, tx.yuan*100)
+		elapsed := time.Since(t0)
+		if err != nil {
+			fmt.Printf("  (%d) 转账失败 %d->%d (%d元): %v\n", i+1, tx.from, tx.to, tx.yuan, err)
+			continue
+		}
+		expectedAfter[tx.from] = afterFrom
+		expectedAfter[tx.to] = afterTo
+		fmt.Printf("  (%d) %d -> %d 转账 %d.00 元 | 付款方: %d.%02d->%d.%02d | 收款方: %d.%02d->%d.%02d | 耗时=%v\n",
+			i+1, tx.from, tx.to, tx.yuan,
+			beforeFrom/100, beforeFrom%100, afterFrom/100, afterFrom%100,
+			beforeTo/100, beforeTo%100, afterTo/100, afterTo%100,
+			elapsed.Round(time.Microsecond))
+	}
+
+	// 查询不存在账户测速
+	const missingID uint32 = 1999999999
+	tMiss := time.Now()
+	_, missErr := ds.GetBalance(missingID)
+	missElapsed := time.Since(tMiss)
+	fmt.Printf("[3. 不存在账户查询] 账户=%d | 返回=%v | 耗时=%v\n", missingID, missErr, missElapsed)
+
+	st := ds.BufferStats()
+	fmt.Printf("[4. 缓冲池统计] Capacity=%d页 | Cached=%d页 | Hits=%d | Misses=%d | HitRate=%.1f%%\n",
+		st.Capacity, st.CachedPages, st.Hits, st.Misses, st.HitRate()*100)
+
+	if err := ds.Close(); err != nil {
+		fmt.Printf("[关闭失败] %v\n", err)
+		os.Exit(1)
+	}
+
+	// 重启重开验证持久化一致性
+	ds2, err := storage.OpenDiskStore(storage.DiskStoreConfig{DataPath: datPath})
+	if err != nil {
+		fmt.Printf("[重启重开失败] %v\n", err)
+		os.Exit(1)
+	}
+	defer ds2.Close()
+
+	allMatch := true
+	for id, want := range expectedAfter {
+		got, err := ds2.GetBalance(id)
+		if err != nil || got != want {
+			allMatch = false
+			fmt.Printf("  [重启校验失败] 账户=%d want=%d got=%d err=%v\n", id, want, got, err)
+		}
+	}
+	if allMatch {
+		fmt.Println("[5. 重启持久化校验] [PASS] 全部 6 个涉事账户重启后读取余额与转账结果完全一致！")
+	}
 }

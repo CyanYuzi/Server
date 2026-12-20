@@ -8,30 +8,62 @@ import (
 	"os/signal"
 	"runtime"
 	"syscall"
+	"time"
 
 	"ledger-engine/internal/account"
 	"ledger-engine/internal/config"
 	"ledger-engine/internal/scheduler"
 	"ledger-engine/internal/server"
+	"ledger-engine/internal/storage"
 )
 
 func main() {
 	addr := flag.String("addr", ":9090", "TCP 监听地址")
 	workers := flag.Int("workers", 4, "后台工作协程数量")
-	numAccounts := flag.Int("accounts", 10000, "启动时预置员工账户数量 (ID: 1..N)")
+	numAccounts := flag.Int("accounts", 10000, "内存模式下启动预置员工账户数量 (ID: 1..N)")
 	batchDelay := flag.Duration("batch-delay", 0, "批处理单账户模拟延迟（如 500us，仅用于手工演示实时抢占，压测保持 0）")
+	datPath := flag.String("dat", "", "实验二定长数据文件路径（如 data/accounts.dat）；留空则使用实验一纯内存模式")
+	bufferPages := flag.Int("buffer-pages", 4096, "磁盘模式 4KB LRU Buffer Pool 页数（4096 页约 16MB）")
 	flag.Parse()
 
 	wm := config.LoadWatermark("configs/watermark.local.json")
 	fmt.Println("=======================================================")
-	fmt.Println("   LedgerEngine - 高并发实时账务调度服务器 (TCP)")
+	fmt.Println("   LedgerEngine - 高并发实时账务调度与亿级存储服务器")
 	fmt.Println("  ", wm.BannerLine())
 	fmt.Printf("   Go: %s | %s/%s | CPUs: %d | Workers: %d\n",
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), *workers)
 	fmt.Println("=======================================================")
 
-	store := account.NewStore()
-	seedAccounts(store, *numAccounts)
+	var (
+		store     server.LedgerStore
+		diskStore *storage.DiskStore
+	)
+
+	if *datPath != "" {
+		t0 := time.Now()
+		ds, err := storage.OpenDiskStore(storage.DiskStoreConfig{
+			DataPath:        *datPath,
+			BufferPoolPages: *bufferPages,
+			SyncWAL:         true,
+			WriteThrough:    true,
+		})
+		if err != nil {
+			log.Fatalf("打开磁盘存储引擎失败: %v", err)
+		}
+		diskStore = ds
+		store = ds
+		rep := ds.RecoveryReport()
+		fmt.Printf("[存储引擎] 磁盘模式 (%s) | 账户数=%d | 稀疏索引=%.2f KB | WAL恢复=%d条(截断%dB) | 启动耗时=%v\n",
+			*datPath, ds.Index().TotalRecords(), float64(ds.Index().MemoryBytes())/1024.0,
+			rep.ReplayedEntries, rep.TruncatedBytes, time.Since(t0).Round(time.Millisecond))
+	} else {
+		memStore := account.NewStore()
+		seedAccounts(memStore, *numAccounts)
+		store = memStore
+		cnt, total := memStore.TotalBalance()
+		fmt.Printf("[存储引擎] 内存模式 | 已预置 %d 个账户（含 1179572757、2045514596），初始总资产: %d.%02d 元\n",
+			cnt, total/100, total%100)
+	}
 
 	schedCfg := scheduler.DefaultConfig()
 	schedCfg.WorkerCount = *workers
@@ -39,7 +71,7 @@ func main() {
 
 	srv := server.New(store, sched, *batchDelay)
 
-	// 监听 Ctrl+C / SIGTERM 信号，优雅关闭监听端口并排空调度队列
+	// 监听 Ctrl+C / SIGTERM 信号，优雅关闭监听端口、排空调度队列并安全刷盘关库
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -47,13 +79,14 @@ func main() {
 		fmt.Println("\n[系统] 收到退出信号，正在优雅关闭服务端并排空任务队列...")
 		_ = srv.Close()
 		sched.Shutdown()
+		if diskStore != nil {
+			if err := diskStore.Close(); err != nil {
+				fmt.Printf("[警告] 关闭磁盘引擎失败: %v\n", err)
+			}
+		}
 	}()
 
-	cnt, total := store.TotalBalance()
-	fmt.Printf("[系统] 已预置 %d 个账户（含示例账户 1179572757、2045514596），初始总资产: %d.%02d 元\n",
-		cnt, total/100, total%100)
 	fmt.Printf("[系统] TCP 服务已启动，监听地址 %s (batch-delay=%s)\n", *addr, *batchDelay)
-
 	if err := srv.ListenAndServe(*addr); err != nil {
 		log.Fatalf("server exited with error: %v", err)
 	}
