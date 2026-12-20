@@ -91,9 +91,14 @@ func (s *Server) handleTransfer(req protocol.Request) protocol.Response {
 	}
 }
 
+const maxBatchAccounts = 100_000
+
 func (s *Server) handleBatchPayroll(req protocol.Request) protocol.Response {
 	if req.Count <= 0 || req.Amount <= 0 {
 		return protocol.Response{OK: false, Error: "count and amount must be positive"}
+	}
+	if req.Count > maxBatchAccounts {
+		return protocol.Response{OK: false, Error: fmt.Sprintf("count exceeds safety limit (%d)", maxBatchAccounts)}
 	}
 	ids := s.store.SampleIDs(req.Count)
 	delay := s.batchDelay
@@ -124,6 +129,9 @@ func (s *Server) handleBatchPayroll(req protocol.Request) protocol.Response {
 func (s *Server) handleBatchInterest(req protocol.Request) protocol.Response {
 	if req.Count <= 0 || req.RateBps <= 0 {
 		return protocol.Response{OK: false, Error: "count and rate_bps must be positive"}
+	}
+	if req.Count > maxBatchAccounts {
+		return protocol.Response{OK: false, Error: fmt.Sprintf("count exceeds safety limit (%d)", maxBatchAccounts)}
 	}
 	ids := s.store.SampleIDs(req.Count)
 	delay := s.batchDelay

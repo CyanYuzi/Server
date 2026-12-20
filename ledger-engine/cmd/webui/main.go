@@ -66,6 +66,8 @@ func main() {
 		Addr:              *httpAddr,
 		Handler:           bridge.routes(),
 		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("webui exited: %v", err)

@@ -24,11 +24,21 @@ type LedgerStore interface {
 	TotalBalance() (count int, total int64)
 }
 
+const (
+	defaultMaxConns        = 1024
+	defaultIdleReadTimeout = 5 * time.Minute
+	defaultWriteTimeout    = 10 * time.Second
+)
+
 // Server 是面向多用户客户端的原生 TCP 接入网关（业务路由见 handlers.go）。
 type Server struct {
 	store      LedgerStore
 	sched      *scheduler.Scheduler
 	batchDelay time.Duration // 演示抢占时的可选单笔延迟（压测时为 0）
+
+	maxConns        int
+	idleReadTimeout time.Duration
+	writeTimeout    time.Duration
 
 	jobsMu   sync.RWMutex
 	jobs     map[string]*scheduler.BatchJob
@@ -43,11 +53,29 @@ type Server struct {
 // New 创建 TCP 服务端实例。
 func New(store LedgerStore, sched *scheduler.Scheduler, batchDelay time.Duration) *Server {
 	return &Server{
-		store:      store,
-		sched:      sched,
-		batchDelay: batchDelay,
-		jobs:       make(map[string]*scheduler.BatchJob),
-		conns:      make(map[net.Conn]struct{}),
+		store:           store,
+		sched:           sched,
+		batchDelay:      batchDelay,
+		maxConns:        defaultMaxConns,
+		idleReadTimeout: defaultIdleReadTimeout,
+		writeTimeout:    defaultWriteTimeout,
+		jobs:            make(map[string]*scheduler.BatchJob),
+		conns:           make(map[net.Conn]struct{}),
+	}
+}
+
+// SetLimits 调整公网防护参数：最大并发连接数、空闲读超时和写超时（<=0 则保留原值）。
+func (s *Server) SetLimits(maxConns int, idleReadTimeout, writeTimeout time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxConns > 0 {
+		s.maxConns = maxConns
+	}
+	if idleReadTimeout > 0 {
+		s.idleReadTimeout = idleReadTimeout
+	}
+	if writeTimeout > 0 {
+		s.writeTimeout = writeTimeout
 	}
 }
 
@@ -57,13 +85,19 @@ func (s *Server) setListener(ln net.Listener) {
 	s.mu.Unlock()
 }
 
-func (s *Server) trackConn(conn net.Conn, add bool) {
+func (s *Server) tryTrackConn(conn net.Conn) bool {
 	s.mu.Lock()
-	if add {
-		s.conns[conn] = struct{}{}
-	} else {
-		delete(s.conns, conn)
+	defer s.mu.Unlock()
+	if s.maxConns > 0 && len(s.conns) >= s.maxConns {
+		return false
 	}
+	s.conns[conn] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackConn(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
 	s.mu.Unlock()
 }
 
@@ -111,27 +145,49 @@ func (s *Server) Serve(ln net.Listener) error {
 			}
 			continue
 		}
-		s.trackConn(conn, true)
+		if !s.tryTrackConn(conn) {
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_ = protocol.WriteJSONLine(conn, protocol.Response{
+				OK:    false,
+				Error: "server: max connections reached",
+			})
+			_ = conn.Close()
+			continue
+		}
 		s.connWG.Add(1)
 		go s.handleConn(conn)
 	}
 }
 
-// handleConn 负责单个 TCP 客户端连接的按行收发循环（一行一条 JSON 请求/响应）。
+// handleConn 负责单个 TCP 客户端连接的按行收发循环（带空闲读超时与写超时防护）。
 func (s *Server) handleConn(conn net.Conn) {
 	defer s.connWG.Done()
-	defer s.trackConn(conn, false)
+	defer s.untrackConn(conn)
 	defer conn.Close()
+
+	s.mu.Lock()
+	idleTimeout := s.idleReadTimeout
+	writeTimeout := s.writeTimeout
+	s.mu.Unlock()
 
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 256*1024)
-	for scanner.Scan() {
+	for {
+		if idleTimeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
+		}
+		if !scanner.Scan() {
+			return
+		}
 		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue
 		}
 		var req protocol.Request
 		if err := json.Unmarshal(line, &req); err != nil {
+			if writeTimeout > 0 {
+				_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			}
 			if writeErr := protocol.WriteJSONLine(conn, protocol.Response{
 				OK:    false,
 				Error: "invalid json: " + err.Error(),
@@ -141,6 +197,9 @@ func (s *Server) handleConn(conn net.Conn) {
 			continue
 		}
 		resp := s.dispatch(req)
+		if writeTimeout > 0 {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		}
 		if err := protocol.WriteJSONLine(conn, resp); err != nil {
 			return
 		}

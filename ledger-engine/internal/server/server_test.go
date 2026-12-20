@@ -295,3 +295,56 @@ func TestServerWithDiskStoreEndToEnd(t *testing.T) {
 	}
 }
 
+// TestServerMaxConnsAndIdleTimeout 验证公网防护：最大连接数限流、空闲连接超时自动断开、批处理超限拦截。
+func TestServerMaxConnsAndIdleTimeout(t *testing.T) {
+	store := account.NewStore()
+	_, _ = store.CreateAccount(1, 100_000)
+	sched := scheduler.New(scheduler.DefaultConfig())
+	defer sched.Shutdown()
+
+	srv := New(store, sched, 0)
+	srv.SetLimits(1, 120*time.Millisecond, 2*time.Second)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	// 1. 建立第 1 条连接占满上限，同时测试超限批处理参数拦截
+	c1, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial c1 failed: %v", err)
+	}
+	defer c1.Close()
+	r1 := bufio.NewScanner(c1)
+	over := sendReq(t, c1, r1, protocol.Request{Op: "batch_payroll", Count: 500_000, Amount: 100})
+	if over.OK {
+		t.Fatalf("expected safety limit rejection, got %+v", over)
+	}
+
+	// 2. 第 2 条连接应被 maxConns=1 立即拒绝
+	c2, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial c2 failed: %v", err)
+	}
+	defer c2.Close()
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	r2 := bufio.NewScanner(c2)
+	if r2.Scan() {
+		var rej protocol.Response
+		_ = json.Unmarshal(r2.Bytes(), &rej)
+		if rej.OK {
+			t.Fatalf("expected rejection for c2, got %+v", rej)
+		}
+	}
+
+	// 3. 等待 c1 超过 120ms 空闲超时，服务端应自动断开 c1
+	time.Sleep(200 * time.Millisecond)
+	_ = c1.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if r1.Scan() {
+		t.Fatalf("expected c1 to be closed by idle timeout")
+	}
+}
+
