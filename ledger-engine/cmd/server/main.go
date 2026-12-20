@@ -53,8 +53,10 @@ func main() {
 		diskStore = ds
 		store = ds
 		rep := ds.RecoveryReport()
-		fmt.Printf("[存储引擎] 磁盘模式 (%s) | 账户数=%d | 稀疏索引=%.2f KB | WAL恢复=%d条(截断%dB) | 启动耗时=%v\n",
-			*datPath, ds.Index().TotalRecords(), float64(ds.Index().MemoryBytes())/1024.0,
+		fmt.Printf("[存储引擎] 磁盘模式 (%s) | 账户数=%d | 稀疏索引=%.2f KB | 布隆过滤器=%.2f KB | WAL恢复=%d条(截断%dB) | 启动耗时=%v\n",
+			*datPath, ds.Index().TotalRecords(),
+			float64(ds.Index().MemoryBytes())/1024.0,
+			float64(ds.BloomMemoryBytes())/1024.0,
 			rep.ReplayedEntries, rep.TruncatedBytes, time.Since(t0).Round(time.Millisecond))
 	} else {
 		memStore := account.NewStore()

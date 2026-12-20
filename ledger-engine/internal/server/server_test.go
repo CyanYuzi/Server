@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"encoding/json"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"ledger-engine/internal/account"
 	"ledger-engine/internal/protocol"
 	"ledger-engine/internal/scheduler"
+	"ledger-engine/internal/storage"
 )
 
 func startTestServer(t *testing.T, numAccounts int) (addr string, store *account.Store, cleanup func()) {
@@ -207,5 +210,88 @@ func TestServerCloseWithIdleClient(t *testing.T) {
 
 	// 客户端不关连接，直接调用服务端 cleanup()（内部含 2s 超时断言）
 	cleanup()
+}
+
+// TestServerWithDiskStoreEndToEnd 验证 TCP 服务端接入实验二 DiskStore（含布隆过滤器+稀疏索引+LRU+WAL）的全链路正确性。
+func TestServerWithDiskStoreEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	datPath := filepath.Join(dir, "e2e.dat")
+	f, err := os.Create(datPath)
+	if err != nil {
+		t.Fatalf("create dat failed: %v", err)
+	}
+	var buf [storage.RecordSize]byte
+	for i := 1; i <= 50; i++ {
+		storage.EncodeRecord(buf[:], storage.Record{
+			AccountID:    uint32(1000 + i),
+			BalanceCents: 100_000, // 1000.00 元
+		})
+		_, _ = f.Write(buf[:])
+	}
+	_ = f.Close()
+
+	ds, err := storage.OpenDiskStore(storage.DiskStoreConfig{
+		DataPath:        datPath,
+		BufferPoolPages: 8,
+		SyncWAL:         false,
+		WriteThrough:    true,
+	})
+	if err != nil {
+		t.Fatalf("OpenDiskStore failed: %v", err)
+	}
+	defer ds.Close()
+
+	sched := scheduler.New(scheduler.DefaultConfig())
+	defer sched.Shutdown()
+	srv := New(ds, sched, 0)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+	reader := bufio.NewScanner(conn)
+
+	// 1. 磁盘模式转账
+	txResp := sendReq(t, conn, reader, protocol.Request{
+		Op: "transfer", FromID: 1001, ToID: 1002, Amount: 25_000,
+	})
+	if !txResp.OK || txResp.FromBalance != 75_000 || txResp.ToBalance != 125_000 {
+		t.Fatalf("disk transfer unexpected resp: %+v", txResp)
+	}
+
+	// 2. 差异化批量发工资（VaryByID=true）
+	payResp := sendReq(t, conn, reader, protocol.Request{
+		Op: "batch_payroll", Count: 10, Amount: 10_000, VaryByID: true,
+	})
+	if !payResp.OK || payResp.Total != 10 {
+		t.Fatalf("disk vary payroll failed: %+v", payResp)
+	}
+	for {
+		prog := sendReq(t, conn, reader, protocol.Request{Op: "batch_progress", TaskID: payResp.TaskID})
+		if prog.Finished {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3. 查不存在账户（走布隆过滤器秒拒）
+	miss := sendReq(t, conn, reader, protocol.Request{Op: "balance", AccountID: 999999})
+	if miss.OK {
+		t.Fatalf("expected not found for 999999, got %+v", miss)
+	}
+
+	// 4. O(1) Stats 检查 + RecentJobs 展示
+	st := sendReq(t, conn, reader, protocol.Request{Op: "stats"})
+	if !st.OK || st.AccountCount != 50 || len(st.RecentJobs) == 0 {
+		t.Fatalf("disk stats unexpected resp: %+v", st)
+	}
 }
 

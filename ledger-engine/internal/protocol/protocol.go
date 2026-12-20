@@ -17,10 +17,21 @@ type Request struct {
 	AccountID uint32 `json:"account_id,omitempty"`
 	FromID    uint32 `json:"from_id,omitempty"`
 	ToID      uint32 `json:"to_id,omitempty"`
-	Amount    int64  `json:"amount,omitempty"`   // 单位：分
-	Count     int    `json:"count,omitempty"`    // 批处理账户数量
-	RateBps   int64  `json:"rate_bps,omitempty"` // 利率（万分比基点，如 250 = 2.50%）
-	TaskID    string `json:"task_id,omitempty"`  // 批处理任务编号（如 B0001）
+	Amount    int64  `json:"amount,omitempty"`     // 单位：分
+	Count     int    `json:"count,omitempty"`      // 批处理账户数量
+	VaryByID  bool   `json:"vary_by_id,omitempty"` // 批量发工资时是否按账户差异化发放
+	RateBps   int64  `json:"rate_bps,omitempty"`   // 利率（万分比基点，如 250 = 2.50%）
+	TaskID    string `json:"task_id,omitempty"`    // 批处理任务编号（如 B0001）
+}
+
+// BatchJobSummary 汇总单个批处理任务的实时进度（供监控台与前端进度条展示）。
+type BatchJobSummary struct {
+	TaskID    string `json:"task_id"`
+	Desc      string `json:"desc"`
+	Completed int    `json:"completed"`
+	Total     int    `json:"total"`
+	Finished  bool   `json:"finished"`
+	Failed    int    `json:"failed"`
 }
 
 // Response 表示服务端返回给客户端的一条行分隔 JSON 响应（以 '\n' 结尾）。
@@ -35,10 +46,11 @@ type Response struct {
 	Total        int              `json:"total,omitempty"`
 	Finished     bool             `json:"finished,omitempty"`
 	Failed       int              `json:"failed,omitempty"`
-	AccountCount int              `json:"account_count,omitempty"`
-	TotalBalance int64            `json:"total_balance,omitempty"`
-	Stats        *scheduler.Stats `json:"stats,omitempty"`
-	Logs         []string         `json:"logs,omitempty"`
+	AccountCount int               `json:"account_count,omitempty"`
+	TotalBalance int64             `json:"total_balance,omitempty"`
+	Stats        *scheduler.Stats  `json:"stats,omitempty"`
+	RecentJobs   []BatchJobSummary `json:"recent_jobs,omitempty"`
+	Logs         []string          `json:"logs,omitempty"`
 }
 
 // WriteJSONLine 将任意结构体编码为单行 JSON 并附带换行符写入连接（按 '\n' 定界防粘包）。

@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LedgerEngine — 高并发账务调度与存储监控控制台</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #162033;
+      --border: #24324a;
+      --text: #e5edf8;
+      --muted: #8da0be;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at top right, #162442 0%, var(--bg) 52%);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 24px;
+      background: rgba(17, 24, 39, 0.92);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      backdrop-filter: blur(8px);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-badge {
+      width: 34px; height: 34px; border-radius: 9px;
+      background: linear-gradient(135deg, #0284c7, #22c55e);
+      display: grid; place-items: center; font-weight: 800; font-family: var(--mono); color: #05101c;
+    }
+    .brand h1 { margin: 0; font-size: 16px; letter-spacing: 0.3px; }
+    .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+    .meta-group { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 12px; border-radius: 999px; font-size: 12px;
+      border: 1px solid var(--border); background: var(--panel-2);
+    }
+    .pill-watermark { border-color: rgba(56, 189, 248, 0.45); color: #bae6fd; font-family: var(--mono); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.err { background: var(--red); box-shadow: 0 0 8px var(--red); }
+
+    .container {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px 24px 36px;
+      display: grid;
+      grid-template-columns: 440px 1fr;
+      gap: 20px;
+    }
+    @media (max-width: 1020px) { .container { grid-template-columns: 1fr; } }
+
+    .col { display: flex; flex-direction: column; gap: 18px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.25);
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 14px;
+    }
+    .card-title { margin: 0; font-size: 15px; font-weight: 600; }
+    .tag {
+      font-size: 11px; padding: 3px 8px; border-radius: 6px;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent); font-family: var(--mono);
+    }
+    .tag.batch { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+
+    .tabs {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+      background: var(--bg); padding: 4px; border-radius: 10px; margin-bottom: 14px;
+    }
+    .tabs.two { grid-template-columns: repeat(2, 1fr); }
+    .tab-btn {
+      border: 0; background: transparent; color: var(--muted);
+      padding: 8px 6px; border-radius: 7px; cursor: pointer; font-size: 13px; font-weight: 600;
+    }
+    .tab-btn.active { background: var(--panel-2); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
+
+    .field { margin-bottom: 11px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+    .field input[type="text"], .field input[type="number"] {
+      width: 100%; padding: 9px 11px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      font-family: var(--mono); font-size: 13px; outline: none;
+    }
+    .field input:focus { border-color: var(--accent); }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .checkbox-row {
+      display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted);
+      margin: 4px 0 12px; cursor: pointer;
+    }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .chip {
+      border: 1px solid var(--border); background: var(--panel-2); color: var(--muted);
+      border-radius: 6px; padding: 4px 8px; font-size: 11px; font-family: var(--mono); cursor: pointer;
+    }
+    .chip:hover { color: var(--text); border-color: var(--accent); }
+
+    .btn {
+      width: 100%; padding: 10px 14px; border-radius: 9px; border: 0;
+      font-size: 13px; font-weight: 600; cursor: pointer; transition: opacity 0.15s;
+    }
+    .btn:hover { opacity: 0.92; }
+    .btn-primary { background: linear-gradient(135deg, #0ea5e9, #2563eb); color: #fff; }
+    .btn-batch { background: linear-gradient(135deg, #f59e0b, #ea580c); color: #fff; }
+    .btn-subtle { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); width: auto; padding: 6px 10px; font-size: 12px; }
+
+    .result-box {
+      margin-top: 12px; padding: 10px 12px; border-radius: 9px; font-size: 12px;
+      font-family: var(--mono); line-height: 1.55; white-space: pre-wrap;
+      background: var(--bg); border: 1px solid var(--border); display: none;
+    }
+    .result-box.show { display: block; }
+    .result-box.ok { border-color: rgba(34, 197, 94, 0.5); color: #bbf7d0; }
+    .result-box.err { border-color: rgba(239, 68, 68, 0.5); color: #fecaca; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+    @media (max-width: 720px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    .kpi {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 20px; font-weight: 700; font-family: var(--mono); margin-top: 6px; color: #f8fafc; }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 3px; font-family: var(--mono); }
+
+    .queue-wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
+    .q-box { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+    .q-head { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 8px; }
+    .bar-bg { height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; width: 0%; transition: width 0.25s; background: var(--green); }
+    .bar-fill.batch { background: var(--amber); }
+
+    .worker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+    .worker-card {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px;
+    }
+    .worker-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .worker-id { font-family: var(--mono); font-size: 13px; font-weight: 700; }
+    .state-badge {
+      font-size: 11px; font-family: var(--mono); padding: 2px 7px; border-radius: 999px;
+      background: #1e293b; color: var(--muted);
+    }
+    .state-badge.REALTIME { background: rgba(34, 197, 94, 0.2); color: #86efac; }
+    .state-badge.BATCH { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }
+    .worker-detail { font-size: 12px; color: var(--muted); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .jobs-list { display: flex; flex-direction: column; gap: 10px; }
+    .job-item { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+    .job-top { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px; font-family: var(--mono); }
+
+    .log-feed {
+      background: #070b14; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; height: 240px; overflow-y: auto;
+      font-family: var(--mono); font-size: 12px; line-height: 1.6;
+    }
+    .log-line { color: #cbd5e1; }
+    .log-line.preempt { color: #fbbf24; font-weight: 600; }
+    .log-line.rt { color: #4ade80; }
+    .log-line.bt { color: #38bdf8; }
+    .empty { color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">LE</div>
+      <div>
+        <h1>LedgerEngine 并发账务与存储引擎控制台</h1>
+        <p>纯 Go 原生 TCP 服务端 + 双队列优先级调度 + 零 GC 稀疏索引 / LRU / WAL</p>
+      </div>
+    </div>
+    <div class="meta-group">
+      <span id="watermarkPill" class="pill pill-watermark">加载水印中...</span>
+      <span class="pill">
+        <span id="connDot" class="dot"></span>
+        <span id="connText">检测连接中...</span>
+      </span>
+      <button id="togglePollBtn" class="btn btn-subtle" onclick="togglePolling()">暂停自动刷新</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 左侧：交互业务区 -->
+    <section class="col">
+      <!-- 1. 快速查余额 -->
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">账户余额查询</h2>
+          <span class="tag">O(1) / 稀疏索引</span>
+        </div>
+        <div class="chips">
+          <button class="chip" onclick="quickBalance(1179572757)">1179572757</button>
+          <button class="chip" onclick="quickBalance(2045514596)">2045514596</button>
+          <button class="chip" onclick="quickBalance(1)">账户 #1</button>
+          <button class="chip" onclick="quickBalance(1999999999)">1999999999 (不存在)</button>
+        </div>
+        <div class="row-2">
+          <div class="field" style="margin-bottom:0">
+            <input id="balAccountID" type="number" value="1179572757" placeholder="输入账户 ID" />
+          </div>
+          <button class="btn btn-primary" onclick="doBalance()">查询余额</button>
+        </div>
+        <div id="balResult" class="result-box"></div>
+      </div>
+
+      <!-- 2. 实时高优业务 -->
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">高优实时交易</h2>
+          <span class="tag">REALTIME PRIORITY</span>
+        </div>
+        <div class="tabs">
+          <button class="tab-btn active" id="rtTab-transfer" onclick="switchRtTab('transfer')">原子转账</button>
+          <button class="tab-btn" id="rtTab-deposit" onclick="switchRtTab('deposit')">账户存款</button>
+          <button class="tab-btn" id="rtTab-withdraw" onclick="switchRtTab('withdraw')">账户取款</button>
+        </div>
+
+        <div id="rtForm-transfer">
+          <div class="row-2">
+            <div class="field">
+              <label>付款账户 ID</label>
+              <input id="txFrom" type="number" value="1179572757" />
+            </div>
+            <div class="field">
+              <label>收款账户 ID</label>
+              <input id="txTo" type="number" value="2045514596" />
+            </div>
+          </div>
+          <div class="field">
+            <label>转账金额（元）</label>
+            <input id="txAmount" type="text" value="100.00" />
+          </div>
+          <button class="btn btn-primary" onclick="doTransfer()">提交实时转账</button>
+        </div>
+
+        <div id="rtForm-deposit" style="display:none">
+          <div class="row-2">
+            <div class="field">
+              <label>账户 ID</label>
+              <input id="depID" type="number" value="1179572757" />
+            </div>
+            <div class="field">
+              <label>存款金额（元）</label>
+              <input id="depAmount" type="text" value="500.00" />
+            </div>
+          </div>
+          <button class="btn btn-primary" onclick="doSingleOp('deposit')">提交实时存款</button>
+        </div>
+
+        <div id="rtForm-withdraw" style="display:none">
+          <div class="row-2">
+            <div class="field">
+              <label>账户 ID</label>
+              <input id="wdID" type="number" value="1179572757" />
+            </div>
+            <div class="field">
+              <label>取款金额（元）</label>
+              <input id="wdAmount" type="text" value="200.00" />
+            </div>
+          </div>
+          <button class="btn btn-primary" onclick="doSingleOp('withdraw')">提交实时取款</button>
+        </div>
+
+        <div id="rtResult" class="result-box"></div>
+      </div>
+
+      <!-- 3. 低优批处理业务 -->
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">低优批处理任务</h2>
+          <span class="tag batch">MICRO-BATCH / ANTI-STARVATION</span>
+        </div>
+        <div class="tabs two">
+          <button class="tab-btn active" id="btTab-payroll" onclick="switchBtTab('payroll')">批量发放工资</button>
+          <button class="tab-btn" id="btTab-interest" onclick="switchBtTab('interest')">批量计算利息</button>
+        </div>
+
+        <div id="btForm-payroll">
+          <div class="row-2">
+            <div class="field">
+              <label>发放账户数量</label>
+              <input id="payCount" type="number" value="10000" />
+            </div>
+            <div class="field">
+              <label>基数工资金额（元）</label>
+              <input id="payAmount" type="text" value="500.00" />
+            </div>
+          </div>
+          <label class="checkbox-row">
+            <input id="payVary" type="checkbox" />
+            按账户 ID 发放差异化绩效工资（+0~400 元阶梯）
+          </label>
+          <button class="btn btn-batch" onclick="doPayroll()">提交批量发工资</button>
+        </div>
+
+        <div id="btForm-interest" style="display:none">
+          <div class="row-2">
+            <div class="field">
+              <label>计息账户数量</label>
+              <input id="intCount" type="number" value="10000" />
+            </div>
+            <div class="field">
+              <label>利率（%，如 2.50）</label>
+              <input id="intRate" type="text" value="2.50" />
+            </div>
+          </div>
+          <button class="btn btn-batch" onclick="doInterest()">提交批量计息</button>
+        </div>
+
+        <div id="btResult" class="result-box"></div>
+      </div>
+    </section>
+
+    <!-- 右侧：实时运行状态监控大盘 -->
+    <section class="col">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">系统运行状态监控（实时）</h2>
+          <span id="pollLatency" class="tag">RTT: --</span>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label">账户总数</div>
+            <div id="kpiAccounts" class="kpi-val">--</div>
+            <div class="kpi-sub">Active Accounts</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">全行总资产（元）</div>
+            <div id="kpiTotal" class="kpi-val">--</div>
+            <div class="kpi-sub">Money Conservation</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">已完成实时任务</div>
+            <div id="kpiRT" class="kpi-val">--</div>
+            <div class="kpi-sub">Realtime Completed</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">已完成批处理</div>
+            <div id="kpiBatch" class="kpi-val">--</div>
+            <div class="kpi-sub">Batch Completed</div>
+          </div>
+        </div>
+
+        <div class="queue-wrap">
+          <div class="q-box">
+            <div class="q-head">
+              <span>高优实时队列 (realtimeQ)</span>
+              <span id="rtQueueText" style="font-family:var(--mono)">0 / 0</span>
+            </div>
+            <div class="bar-bg"><div id="rtQueueBar" class="bar-fill"></div></div>
+          </div>
+          <div class="q-box">
+            <div class="q-head">
+              <span>低优批处理队列 (batchQ)</span>
+              <span id="btQueueText" style="font-family:var(--mono)">0 / 0</span>
+            </div>
+            <div class="bar-bg"><div id="btQueueBar" class="bar-fill batch"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">后台 Worker 协程池实时状态</h2>
+          <span class="tag">WORKER POOL</span>
+        </div>
+        <div id="workerGrid" class="worker-grid">
+          <div class="empty">等待服务端数据...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">批处理进度追踪</h2>
+          <span class="tag batch">LIVE PROGRESS</span>
+        </div>
+        <div id="jobsList" class="jobs-list">
+          <div class="empty">暂无批处理任务，可在左侧提交发工资或计息观察微批次推进。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">调度抢占轨迹日志</h2>
+          <span class="tag">PREEMPTION TRACE</span>
+        </div>
+        <div id="logFeed" class="log-feed">
+          <div class="empty">等待调度事件...</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let polling = true;
+    let pollTimer = null;
+
+    function formatYuan(cents) {
+      if (cents === undefined || cents === null) return "0.00";
+      const neg = cents < 0 ? "-" : "";
+      const abs = Math.abs(cents);
+      const y = Math.floor(abs / 100);
+      const c = String(abs % 100).padStart(2, "0");
+      return `${neg}${y.toLocaleString("en-US")}.${c}`;
+    }
+
+    function showBox(id, ok, text) {
+      const el = document.getElementById(id);
+      el.className = "result-box show " + (ok ? "ok" : "err");
+      el.textContent = text;
+    }
+
+    function switchRtTab(name) {
+      ["transfer", "deposit", "withdraw"].forEach(k => {
+        document.getElementById("rtTab-" + k).classList.toggle("active", k === name);
+        document.getElementById("rtForm-" + k).style.display = k === name ? "block" : "none";
+      });
+    }
+
+    function switchBtTab(name) {
+      ["payroll", "interest"].forEach(k => {
+        document.getElementById("btTab-" + k).classList.toggle("active", k === name);
+        document.getElementById("btForm-" + k).style.display = k === name ? "block" : "none";
+      });
+    }
+
+    async function postAction(payload) {
+      const res = await fetch("/api/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      return res.json();
+    }
+
+    function quickBalance(id) {
+      document.getElementById("balAccountID").value = id;
+      doBalance();
+    }
+
+    async function doBalance() {
+      const id = Number(document.getElementById("balAccountID").value);
+      const data = await postAction({ op: "balance", account_id: id });
+      if (!data.ok) {
+        showBox("balResult", false, `查询失败：${data.error} (${data.latency_us} µs)`);
+        return;
+      }
+      showBox("balResult", true, `账户 ID：${id}\n当前余额：${formatYuan(data.balance)} 元\nTCP 往返耗时：${data.latency_us} µs`);
+    }
+
+    async function doTransfer() {
+      const fromId = Number(document.getElementById("txFrom").value);
+      const toId = Number(document.getElementById("txTo").value);
+      const amount = document.getElementById("txAmount").value;
+      const data = await postAction({ op: "transfer", from_id: fromId, to_id: toId, amount_yuan: amount });
+      if (!data.ok) {
+        showBox("rtResult", false, `[${data.task_id || "ERR"}] 转账失败：${data.error}`);
+        return;
+      }
+      showBox("rtResult", true,
+        `[${data.task_id}] 原子转账成功（耗时 ${data.latency_us} µs）\n` +
+        `付款账户 ${fromId} 最新余额：${formatYuan(data.from_balance)} 元\n` +
+        `收款账户 ${toId} 最新余额：${formatYuan(data.to_balance)} 元`
+      );
+      refreshDashboard();
+    }
+
+    async function doSingleOp(op) {
+      const id = Number(document.getElementById(op === "deposit" ? "depID" : "wdID").value);
+      const amount = document.getElementById(op === "deposit" ? "depAmount" : "wdAmount").value;
+      const label = op === "deposit" ? "存款" : "取款";
+      const data = await postAction({ op, account_id: id, amount_yuan: amount });
+      if (!data.ok) {
+        showBox("rtResult", false, `[${data.task_id || "ERR"}] ${label}失败：${data.error}`);
+        return;
+      }
+      showBox("rtResult", true,
+        `[${data.task_id}] ${label}成功（耗时 ${data.latency_us} µs）\n` +
+        `账户 ${id} 当前余额：${formatYuan(data.balance)} 元`
+      );
+      refreshDashboard();
+    }
+
+    async function doPayroll() {
+      const count = Number(document.getElementById("payCount").value);
+      const amount = document.getElementById("payAmount").value;
+      const vary = document.getElementById("payVary").checked;
+      const data = await postAction({ op: "batch_payroll", count, amount_yuan: amount, vary_by_id: vary });
+      if (!data.ok) {
+        showBox("btResult", false, `提交发工资失败：${data.error}`);
+        return;
+      }
+      showBox("btResult", true, `[${data.task_id}] 批量发工资已提交（共 ${data.total} 个账户），可在右侧实时观看进度与插队日志！`);
+      refreshDashboard();
+    }
+
+    async function doInterest() {
+      const count = Number(document.getElementById("intCount").value);
+      const rate = document.getElementById("intRate").value;
+      const data = await postAction({ op: "batch_interest", count, rate_pct: rate });
+      if (!data.ok) {
+        showBox("btResult", false, `提交计息失败：${data.error}`);
+        return;
+      }
+      showBox("btResult", true, `[${data.task_id}] 批量计息已提交（共 ${data.total} 个账户，利率 ${rate}%）`);
+      refreshDashboard();
+    }
+
+    function escapeHTML(s) {
+      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    async function refreshDashboard() {
+      try {
+        const res = await fetch("/api/dashboard");
+        const d = await res.json();
+        const dot = document.getElementById("connDot");
+        const txt = document.getElementById("connText");
+
+        if (!d.connected) {
+          dot.className = "dot err";
+          txt.textContent = "服务端未连接";
+          document.getElementById("pollLatency").textContent = "OFFLINE";
+          return;
+        }
+        dot.className = "dot ok";
+        txt.textContent = "TCP 实时在线";
+        document.getElementById("pollLatency").textContent = `RTT: ${d.latency_us} µs`;
+
+        document.getElementById("kpiAccounts").textContent = (d.account_count || 0).toLocaleString("en-US");
+        document.getElementById("kpiTotal").textContent = formatYuan(d.total_balance);
+
+        const st = d.stats || {};
+        document.getElementById("kpiRT").textContent = (st.CompletedRealtime || 0).toLocaleString("en-US");
+        document.getElementById("kpiBatch").textContent = (st.CompletedBatch || 0).toLocaleString("en-US");
+
+        const rtLen = st.RealtimeQueueLen || 0, rtCap = st.RealtimeQueueCap || 1;
+        const btLen = st.BatchQueueLen || 0, btCap = st.BatchQueueCap || 1;
+        document.getElementById("rtQueueText").textContent = `${rtLen} / ${rtCap}`;
+        document.getElementById("rtQueueBar").style.width = `${Math.min(100, (rtLen / rtCap) * 100)}%`;
+        document.getElementById("btQueueText").textContent = `${btLen} / ${btCap}`;
+        document.getElementById("btQueueBar").style.width = `${Math.min(100, (btLen / btCap) * 100)}%`;
+
+        const workers = st.Workers || [];
+        document.getElementById("workerGrid").innerHTML = workers.map(w => `
+          <div class="worker-card">
+            <div class="worker-top">
+              <span class="worker-id">Worker #${w.WorkerID}</span>
+              <span class="state-badge ${escapeHTML(w.State)}">${escapeHTML(w.State)}</span>
+            </div>
+            <div class="worker-detail" title="${escapeHTML(w.Detail)}">[${escapeHTML(w.CurrentTaskID)}] ${escapeHTML(w.Detail)}</div>
+          </div>
+        `).join("");
+
+        const jobs = d.recent_jobs || [];
+        if (jobs.length === 0) {
+          document.getElementById("jobsList").innerHTML = '<div class="empty">暂无批处理任务，可在左侧提交发工资或计息观察微批次推进。</div>';
+        } else {
+          document.getElementById("jobsList").innerHTML = jobs.map(j => {
+            const pct = j.total > 0 ? ((j.completed / j.total) * 100).toFixed(1) : "100.0";
+            const statusText = j.finished ? `已完成 (失败 ${j.failed})` : "执行中...";
+            return `
+              <div class="job-item">
+                <div class="job-top">
+                  <span><strong>${escapeHTML(j.task_id)}</strong> ${escapeHTML(j.desc)}</span>
+                  <span>${j.completed} / ${j.total} (${pct}%) · ${statusText}</span>
+                </div>
+                <div class="bar-bg"><div class="bar-fill batch" style="width:${pct}%"></div></div>
+              </div>
+            `;
+          }).join("");
+        }
+
+        const logs = d.logs || [];
+        const feed = document.getElementById("logFeed");
+        if (logs.length === 0) {
+          feed.innerHTML = '<div class="empty">暂无调度日志</div>';
+        } else {
+          const recent = logs.slice(-40);
+          feed.innerHTML = recent.map(line => {
+            let cls = "log-line";
+            if (line.includes("[调度抢占]")) cls += " preempt";
+            else if (line.includes("[实时业务")) cls += " rt";
+            else if (line.includes("[批处理")) cls += " bt";
+            return `<div class="${cls}">${escapeHTML(line)}</div>`;
+          }).join("");
+          feed.scrollTop = feed.scrollHeight;
+        }
+      } catch (e) {
+        document.getElementById("connDot").className = "dot err";
+        document.getElementById("connText").textContent = "控制台离线";
+      }
+    }
+
+    function togglePolling() {
+      polling = !polling;
+      document.getElementById("togglePollBtn").textContent = polling ? "暂停自动刷新" : "恢复自动刷新";
+      if (polling) {
+        refreshDashboard();
+        pollTimer = setInterval(refreshDashboard, 400);
+      } else if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    async function init() {
+      try {
+        const res = await fetch("/api/meta");
+        const meta = await res.json();
+        document.getElementById("watermarkPill").textContent = meta.watermark;
+      } catch {}
+      refreshDashboard();
+      pollTimer = setInterval(refreshDashboard, 400);
+    }
+    init();
+  </script>
+</body>
+</html>

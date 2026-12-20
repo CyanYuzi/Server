@@ -184,3 +184,83 @@ func TestDiskStoreConcurrentTransfers(t *testing.T) {
 		t.Fatalf("disk store money conservation violated! before=%d after=%d", beforeTotal, afterTotal)
 	}
 }
+
+func TestBloomFilterNoFalseNegativesAndLowFPR(t *testing.T) {
+	const n = 50000
+	bf := NewBloomFilter(n, 0.01)
+	for i := uint32(1); i <= n; i++ {
+		bf.Add(1_000_000_000 + i*7)
+	}
+	// 1. 零假阴性（所有已插入元素必须 100% 返回 true）
+	for i := uint32(1); i <= n; i++ {
+		if !bf.MayContain(1_000_000_000 + i*7) {
+			t.Fatalf("bloom filter false negative on inserted ID %d", 1_000_000_000+i*7)
+		}
+	}
+	// 2. 统计未插入元素的误判率（目标 ~1%，放宽上限至 3% 避免随机波动）
+	falsePositives := 0
+	const probes = 20000
+	for i := uint32(1); i <= probes; i++ {
+		if bf.MayContain(1_000_000_000 + i*7 + 1) {
+			falsePositives++
+		}
+	}
+	fpr := float64(falsePositives) / float64(probes)
+	if fpr > 0.03 {
+		t.Fatalf("bloom filter FPR too high: %.4f (%d/%d)", fpr, falsePositives, probes)
+	}
+}
+
+// TestDiskStoreFrequentCheckpointAndTotalBalance 验证高频并发写 + Checkpoint 竞态安全与 O(1) TotalBalance 精确一致。
+func TestDiskStoreFrequentCheckpointAndTotalBalance(t *testing.T) {
+	datPath := createTestDatFile(t, 300)
+	ds, err := OpenDiskStore(DiskStoreConfig{
+		DataPath:        datPath,
+		BufferPoolPages: 4,
+		SyncWAL:         false,
+		WriteThrough:    false,
+		CheckpointEvery: 5, // 极高频触发 Checkpoint 与并发写入碰撞
+	})
+	if err != nil {
+		t.Fatalf("OpenDiskStore failed: %v", err)
+	}
+
+	_, initTotal := ds.TotalBalance()
+	var wg sync.WaitGroup
+	wg.Add(10)
+	for w := 0; w < 10; w++ {
+		w := w
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				id := uint32(1000 + ((w*10 + i) % 300) * 10)
+				if _, err := ds.Deposit(id, 100); err != nil {
+					t.Errorf("Deposit failed: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// O(1) TotalBalance 必须精确等于 initTotal + 10*20*100
+	expectedTotal := initTotal + 10*20*100
+	_, gotTotal := ds.TotalBalance()
+	if gotTotal != expectedTotal {
+		t.Fatalf("O(1) TotalBalance mismatch: want=%d got=%d", expectedTotal, gotTotal)
+	}
+	if err := ds.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	// 重启重开后重新扫描磁盘文件统计的总余额，验证持久化一分不差
+	ds2, err := OpenDiskStore(DiskStoreConfig{DataPath: datPath})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer ds2.Close()
+	if _, reopenedTotal := ds2.TotalBalance(); reopenedTotal != expectedTotal {
+		t.Fatalf("reopened TotalBalance mismatch: want=%d got=%d", expectedTotal, reopenedTotal)
+	}
+}
+

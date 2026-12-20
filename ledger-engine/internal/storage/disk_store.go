@@ -15,12 +15,13 @@ const lockStripes = 256
 
 // DiskStoreConfig 配置磁盘存储引擎参数。
 type DiskStoreConfig struct {
-	DataPath         string // 定长数据文件路径（accounts.dat）
-	WALPath          string // 预写日志路径（为空时默认 DataPath + ".wal"）
-	BufferPoolPages  int    // LRU 4KB 缓冲池容量（默认 4096 页 = 16MB）
-	SyncWAL          bool   // 每次写 WAL 是否执行 fsync（默认 true，确保崩溃不丢已提交事务）
-	WriteThrough     bool   // 修改数据页后是否立即写回数据文件（默认 true）
-	CheckpointEvery  uint64 // 每累计多少笔写操作触发一次自动 Checkpoint（默认 1024）
+	DataPath        string // 定长数据文件路径（accounts.dat）
+	WALPath         string // 预写日志路径（为空时默认 DataPath + ".wal"）
+	BufferPoolPages int    // LRU 4KB 缓冲池容量（默认 4096 页 = 16MB）
+	SyncWAL         bool   // 每次写 WAL 是否执行 fsync（确保崩溃不丢已提交事务）
+	WriteThrough    bool   // 修改数据页后是否立即写回数据文件
+	CheckpointEvery uint64 // 每累计多少笔写操作触发一次自动 Checkpoint（默认 1024）
+	DisableBloom    bool   // 默认启用布隆过滤器；设为 true 可关闭用于性能对比测试
 }
 
 // RecoveryReport 记录启动打开引擎时的 WAL 崩溃恢复统计。
@@ -29,23 +30,29 @@ type RecoveryReport struct {
 	TruncatedBytes  int64
 }
 
-// DiskStore 融合“零GC稀疏索引 + 4KB LRU缓冲池 + CRC32 WAL预写日志 + 256分段账户锁”，
+// DiskStore 融合“布隆过滤器 + 零GC稀疏索引 + 4KB LRU缓冲池 + CRC32 WAL预写日志 + 256分段账户锁”，
 // 并完整实现与实验一 server.LedgerStore 相同的账务接口。
 type DiskStore struct {
 	cfg   DiskStoreConfig
 	file  *os.File
 	index *SparseIndex
+	bloom *BloomFilter
 	bp    *BufferPool
 	wal   *WAL
 
 	locks [lockStripes]sync.Mutex // 按 stripeIdx 升序加锁防并发转账死锁
 
+	// cpMu 保护 WAL Checkpoint 与普通写事务的并发安全：
+	// 普通写事务持有 RLock（可高并发并行）；Checkpoint 持有 Lock 独占瞬间完成 FlushAll + wal.Reset，
+	// 彻底消除“FlushAll 与 wal.Reset 之间新提交事务日志被误清”的并发竞态窗口。
+	cpMu          sync.RWMutex
 	writesSinceCP atomic.Uint64
-	cpMu          sync.Mutex
-	recovery      RecoveryReport
+
+	totalBalance atomic.Int64 // O(1) 实时维护全库总余额，避免亿级数据查监控卡盘
+	recovery     RecoveryReport
 }
 
-// OpenDiskStore 打开定长账户数据文件，构建稀疏索引、初始化 LRU 缓冲池并自动执行 WAL 崩溃恢复。
+// OpenDiskStore 打开定长账户数据文件，单趟构建稀疏索引与布隆过滤器、初始化 LRU 缓冲池并自动执行 WAL 崩溃恢复。
 func OpenDiskStore(cfg DiskStoreConfig) (*DiskStore, error) {
 	if cfg.DataPath == "" {
 		return nil, fmt.Errorf("storage: DataPath is required")
@@ -65,7 +72,7 @@ func OpenDiskStore(cfg DiskStoreConfig) (*DiskStore, error) {
 		return nil, err
 	}
 
-	idx, err := BuildSparseIndex(f)
+	idx, bloom, initTotal, err := BuildIndexAndMeta(f, !cfg.DisableBloom)
 	if err != nil {
 		_ = f.Close()
 		return nil, err
@@ -87,9 +94,11 @@ func OpenDiskStore(cfg DiskStoreConfig) (*DiskStore, error) {
 		cfg:   cfg,
 		file:  f,
 		index: idx,
+		bloom: bloom,
 		bp:    bp,
 		wal:   wal,
 	}
+	ds.totalBalance.Store(initTotal)
 
 	if err := ds.recoverFromWAL(); err != nil {
 		_ = wal.Close()
@@ -143,8 +152,13 @@ func (ds *DiskStore) applyRecoveredBalance(id uint32, newBal int64) error {
 	if !found {
 		return account.ErrAccountNotFound
 	}
+	delta := newBal - rec.BalanceCents
 	rec.BalanceCents = newBal
-	return ds.bp.UpdateRecord(p, slot, rec, false)
+	if err := ds.bp.UpdateRecord(p, slot, rec, false); err != nil {
+		return err
+	}
+	ds.totalBalance.Add(delta)
+	return nil
 }
 
 // RecoveryReport 返回启动时 WAL 崩溃恢复的统计结果。
@@ -157,13 +171,24 @@ func (ds *DiskStore) Index() *SparseIndex {
 	return ds.index
 }
 
+// BloomMemoryBytes 返回布隆过滤器占用的内存字节数（未启用时为 0）。
+func (ds *DiskStore) BloomMemoryBytes() int {
+	if ds.bloom == nil {
+		return 0
+	}
+	return ds.bloom.MemoryBytes()
+}
+
 // BufferStats 返回 LRU 缓冲池命中率与淘汰统计。
 func (ds *DiskStore) BufferStats() BufferStats {
 	return ds.bp.Stats()
 }
 
-// Close 优雅停机：刷回所有脏页 + fsync + 清空 WAL Checkpoint + 关闭文件。
+// Close 优雅停机：独占 Checkpoint 锁 -> 刷回所有脏页 + fsync -> 清空 WAL -> 关闭文件。
 func (ds *DiskStore) Close() error {
+	ds.cpMu.Lock()
+	defer ds.cpMu.Unlock()
+
 	var firstErr error
 	if err := ds.bp.FlushAll(); err != nil && firstErr == nil {
 		firstErr = err
@@ -212,10 +237,16 @@ func (ds *DiskStore) lockTwoStripes(id1, id2 uint32) func() {
 }
 
 func (ds *DiskStore) lookupRecord(id uint32) (pageID int, slot int, rec Record, err error) {
+	// 1. 布隆过滤器 O(1) 零磁盘 I/O 快速拦截不存在账户
+	if ds.bloom != nil && !ds.bloom.MayContain(id) {
+		return 0, -1, Record{}, account.ErrAccountNotFound
+	}
+	// 2. 零 GC 稀疏内存索引二分定位 4KB 页号
 	p, ok := ds.index.LocatePage(id)
 	if !ok {
 		return 0, -1, Record{}, account.ErrAccountNotFound
 	}
+	// 3. LRU Buffer Pool 获取 4KB 页并页内二分
 	r, sl, found, err := ds.bp.GetRecord(p, id)
 	if err != nil {
 		return 0, -1, Record{}, err
@@ -226,6 +257,8 @@ func (ds *DiskStore) lookupRecord(id uint32) (pageID int, slot int, rec Record, 
 	return p, sl, r, nil
 }
 
+// maybeCheckpoint 在写操作达到阈值时，持独占写锁安全刷脏页并截断 WAL。
+// 必须在释放账户分段锁和 cpMu.RLock() 之后调用，防止锁顺序反转死锁。
 func (ds *DiskStore) maybeCheckpoint() {
 	if ds.writesSinceCP.Add(1)%ds.cfg.CheckpointEvery != 0 {
 		return
@@ -239,7 +272,7 @@ func (ds *DiskStore) maybeCheckpoint() {
 	}
 }
 
-// GetBalance 查询指定账户余额（稀疏索引二分 -> LRU 缓冲池 -> 页内二分）。
+// GetBalance 查询指定账户余额（布隆过滤器 -> 稀疏索引二分 -> LRU 缓冲池 -> 页内二分）。
 func (ds *DiskStore) GetBalance(id uint32) (int64, error) {
 	unlock := ds.lockStripe(id)
 	defer unlock()
@@ -256,27 +289,41 @@ func (ds *DiskStore) Deposit(id uint32, amount int64) (int64, error) {
 	if amount <= 0 {
 		return 0, account.ErrInvalidAmount
 	}
-	unlock := ds.lockStripe(id)
-	defer unlock()
 
-	p, slot, rec, err := ds.lookupRecord(id)
+	var newBal int64
+	err := func() error {
+		ds.cpMu.RLock()
+		defer ds.cpMu.RUnlock()
+
+		unlock := ds.lockStripe(id)
+		defer unlock()
+
+		p, slot, rec, err := ds.lookupRecord(id)
+		if err != nil {
+			return err
+		}
+		rec.BalanceCents += amount
+
+		if _, err := ds.wal.Append(WALEntry{
+			OpType:     WALOpSingle,
+			FromID:     id,
+			NewFromBal: rec.BalanceCents,
+		}); err != nil {
+			return err
+		}
+		if err := ds.bp.UpdateRecord(p, slot, rec, ds.cfg.WriteThrough); err != nil {
+			return err
+		}
+		ds.totalBalance.Add(amount)
+		newBal = rec.BalanceCents
+		return nil
+	}()
 	if err != nil {
 		return 0, err
 	}
-	rec.BalanceCents += amount
 
-	if _, err := ds.wal.Append(WALEntry{
-		OpType:     WALOpSingle,
-		FromID:     id,
-		NewFromBal: rec.BalanceCents,
-	}); err != nil {
-		return 0, err
-	}
-	if err := ds.bp.UpdateRecord(p, slot, rec, ds.cfg.WriteThrough); err != nil {
-		return 0, err
-	}
 	ds.maybeCheckpoint()
-	return rec.BalanceCents, nil
+	return newBal, nil
 }
 
 // Withdraw 从指定账户取款（先查余额 -> 先写 WAL + fsync -> 再更新缓冲页）。
@@ -284,30 +331,45 @@ func (ds *DiskStore) Withdraw(id uint32, amount int64) (int64, error) {
 	if amount <= 0 {
 		return 0, account.ErrInvalidAmount
 	}
-	unlock := ds.lockStripe(id)
-	defer unlock()
 
-	p, slot, rec, err := ds.lookupRecord(id)
+	var newBal int64
+	err := func() error {
+		ds.cpMu.RLock()
+		defer ds.cpMu.RUnlock()
+
+		unlock := ds.lockStripe(id)
+		defer unlock()
+
+		p, slot, rec, err := ds.lookupRecord(id)
+		if err != nil {
+			return err
+		}
+		if rec.BalanceCents < amount {
+			newBal = rec.BalanceCents
+			return account.ErrInsufficientFunds
+		}
+		rec.BalanceCents -= amount
+
+		if _, err := ds.wal.Append(WALEntry{
+			OpType:     WALOpSingle,
+			FromID:     id,
+			NewFromBal: rec.BalanceCents,
+		}); err != nil {
+			return err
+		}
+		if err := ds.bp.UpdateRecord(p, slot, rec, ds.cfg.WriteThrough); err != nil {
+			return err
+		}
+		ds.totalBalance.Add(-amount)
+		newBal = rec.BalanceCents
+		return nil
+	}()
 	if err != nil {
-		return 0, err
+		return newBal, err
 	}
-	if rec.BalanceCents < amount {
-		return rec.BalanceCents, account.ErrInsufficientFunds
-	}
-	rec.BalanceCents -= amount
 
-	if _, err := ds.wal.Append(WALEntry{
-		OpType:     WALOpSingle,
-		FromID:     id,
-		NewFromBal: rec.BalanceCents,
-	}); err != nil {
-		return 0, err
-	}
-	if err := ds.bp.UpdateRecord(p, slot, rec, ds.cfg.WriteThrough); err != nil {
-		return 0, err
-	}
 	ds.maybeCheckpoint()
-	return rec.BalanceCents, nil
+	return newBal, nil
 }
 
 // TransferWithBalances 原子执行磁盘跨账户转账（按分段升序加锁 -> 先写 WAL + fsync -> 再改双方数据页）。
@@ -324,49 +386,64 @@ func (ds *DiskStore) transferInternal(fromID, toID uint32, amount int64, simulat
 		return 0, 0, account.ErrSameAccount
 	}
 
-	unlock := ds.lockTwoStripes(fromID, toID)
-	defer unlock()
+	var fromBal, toBal int64
+	err := func() error {
+		ds.cpMu.RLock()
+		defer ds.cpMu.RUnlock()
 
-	fromPage, fromSlot, fromRec, err := ds.lookupRecord(fromID)
+		unlock := ds.lockTwoStripes(fromID, toID)
+		defer unlock()
+
+		fromPage, fromSlot, fromRec, err := ds.lookupRecord(fromID)
+		if err != nil {
+			return err
+		}
+		toPage, toSlot, toRec, err := ds.lookupRecord(toID)
+		if err != nil {
+			return err
+		}
+		if fromRec.BalanceCents < amount {
+			fromBal, toBal = fromRec.BalanceCents, toRec.BalanceCents
+			return account.ErrInsufficientFunds
+		}
+
+		fromRec.BalanceCents -= amount
+		toRec.BalanceCents += amount
+
+		// Write-Ahead Logging 核心铁律：修改任何数据页之前，必须先把转账新余额写入 WAL 并 fsync！
+		if _, err := ds.wal.Append(WALEntry{
+			OpType:     WALOpTransfer,
+			FromID:     fromID,
+			NewFromBal: fromRec.BalanceCents,
+			ToID:       toID,
+			NewToBal:   toRec.BalanceCents,
+		}); err != nil {
+			return err
+		}
+
+		if err := ds.bp.UpdateRecord(fromPage, fromSlot, fromRec, ds.cfg.WriteThrough); err != nil {
+			return err
+		}
+		if simulateCrashAfterFrom {
+			_ = ds.bp.FlushAll()
+			fromBal, toBal = fromRec.BalanceCents, toRec.BalanceCents
+			return nil
+		}
+
+		if err := ds.bp.UpdateRecord(toPage, toSlot, toRec, ds.cfg.WriteThrough); err != nil {
+			return err
+		}
+		fromBal, toBal = fromRec.BalanceCents, toRec.BalanceCents
+		return nil
+	}()
 	if err != nil {
-		return 0, 0, err
-	}
-	toPage, toSlot, toRec, err := ds.lookupRecord(toID)
-	if err != nil {
-		return 0, 0, err
-	}
-	if fromRec.BalanceCents < amount {
-		return fromRec.BalanceCents, toRec.BalanceCents, account.ErrInsufficientFunds
+		return fromBal, toBal, err
 	}
 
-	fromRec.BalanceCents -= amount
-	toRec.BalanceCents += amount
-
-	// Write-Ahead Logging 核心铁律：修改任何数据页之前，必须先把转账新余额写入 WAL 并 fsync！
-	if _, err := ds.wal.Append(WALEntry{
-		OpType:     WALOpTransfer,
-		FromID:     fromID,
-		NewFromBal: fromRec.BalanceCents,
-		ToID:       toID,
-		NewToBal:   toRec.BalanceCents,
-	}); err != nil {
-		return 0, 0, err
+	if !simulateCrashAfterFrom {
+		ds.maybeCheckpoint()
 	}
-
-	if err := ds.bp.UpdateRecord(fromPage, fromSlot, fromRec, ds.cfg.WriteThrough); err != nil {
-		return 0, 0, err
-	}
-	if simulateCrashAfterFrom {
-		// 故意模拟：付款方已写入磁盘，收款方尚未写入时进程崩溃！
-		_ = ds.bp.FlushAll()
-		return fromRec.BalanceCents, toRec.BalanceCents, nil
-	}
-
-	if err := ds.bp.UpdateRecord(toPage, toSlot, toRec, ds.cfg.WriteThrough); err != nil {
-		return 0, 0, err
-	}
-	ds.maybeCheckpoint()
-	return fromRec.BalanceCents, toRec.BalanceCents, nil
+	return fromBal, toBal, nil
 }
 
 // ApplyInterest 对指定账户按万分比基点利率原子计息并持久化。
@@ -374,31 +451,45 @@ func (ds *DiskStore) ApplyInterest(id uint32, rateBps int64) (int64, int64, erro
 	if rateBps <= 0 {
 		return 0, 0, account.ErrInvalidRate
 	}
-	unlock := ds.lockStripe(id)
-	defer unlock()
 
-	p, slot, rec, err := ds.lookupRecord(id)
+	var interest, newBal int64
+	err := func() error {
+		ds.cpMu.RLock()
+		defer ds.cpMu.RUnlock()
+
+		unlock := ds.lockStripe(id)
+		defer unlock()
+
+		p, slot, rec, err := ds.lookupRecord(id)
+		if err != nil {
+			return err
+		}
+		interest = (rec.BalanceCents * rateBps) / 10000
+		rec.BalanceCents += interest
+
+		if _, err := ds.wal.Append(WALEntry{
+			OpType:     WALOpSingle,
+			FromID:     id,
+			NewFromBal: rec.BalanceCents,
+		}); err != nil {
+			return err
+		}
+		if err := ds.bp.UpdateRecord(p, slot, rec, ds.cfg.WriteThrough); err != nil {
+			return err
+		}
+		ds.totalBalance.Add(interest)
+		newBal = rec.BalanceCents
+		return nil
+	}()
 	if err != nil {
 		return 0, 0, err
 	}
-	interest := (rec.BalanceCents * rateBps) / 10000
-	rec.BalanceCents += interest
 
-	if _, err := ds.wal.Append(WALEntry{
-		OpType:     WALOpSingle,
-		FromID:     id,
-		NewFromBal: rec.BalanceCents,
-	}); err != nil {
-		return 0, 0, err
-	}
-	if err := ds.bp.UpdateRecord(p, slot, rec, ds.cfg.WriteThrough); err != nil {
-		return 0, 0, err
-	}
 	ds.maybeCheckpoint()
-	return interest, rec.BalanceCents, nil
+	return interest, newBal, nil
 }
 
-// SampleIDs 从有序数据文件头部读取前 n 个账户 ID（供实验一批量发工资/算利息对接使用）。
+// SampleIDs 顺序批量从有序数据文件头部读取前 n 个账户 ID（避免 n 次独立 ReadAt 系统调用）。
 func (ds *DiskStore) SampleIDs(n int) []uint32 {
 	total := int(ds.index.TotalRecords())
 	if n <= 0 || n > total {
@@ -407,10 +498,18 @@ func (ds *DiskStore) SampleIDs(n int) []uint32 {
 	if n == 0 {
 		return nil
 	}
+
+	f, err := os.Open(ds.cfg.DataPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	br := bufio.NewReaderSize(f, 256*1024)
 	ids := make([]uint32, 0, n)
 	var buf [RecordSize]byte
 	for i := 0; i < n; i++ {
-		if _, err := ds.file.ReadAt(buf[:], int64(i)*RecordSize); err != nil {
+		if _, err := io.ReadFull(br, buf[:]); err != nil {
 			break
 		}
 		ids = append(ids, DecodeRecord(buf[:]).AccountID)
@@ -418,25 +517,7 @@ func (ds *DiskStore) SampleIDs(n int) []uint32 {
 	return ids
 }
 
-// TotalBalance 刷盘后顺序统计磁盘数据文件的账户总数与全行总余额。
+// TotalBalance O(1) 纳秒级返回当前全库账户总数与总余额（2 亿条数据下依然瞬时响应）。
 func (ds *DiskStore) TotalBalance() (int, int64) {
-	_ = ds.bp.FlushAll()
-	f, err := os.Open(ds.cfg.DataPath)
-	if err != nil {
-		return int(ds.index.TotalRecords()), 0
-	}
-	defer f.Close()
-
-	br := bufio.NewReaderSize(f, 1024*1024)
-	var buf [RecordSize]byte
-	var count int
-	var total int64
-	for {
-		if _, err := io.ReadFull(br, buf[:]); err != nil {
-			break
-		}
-		count++
-		total += DecodeRecord(buf[:]).BalanceCents
-	}
-	return count, total
+	return int(ds.index.TotalRecords()), ds.totalBalance.Load()
 }

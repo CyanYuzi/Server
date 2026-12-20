@@ -30,8 +30,9 @@ type Server struct {
 	sched      *scheduler.Scheduler
 	batchDelay time.Duration // 演示抢占时的可选单笔延迟（压测时为 0）
 
-	jobsMu sync.RWMutex
-	jobs   map[string]*scheduler.BatchJob
+	jobsMu   sync.RWMutex
+	jobs     map[string]*scheduler.BatchJob
+	jobOrder []string // 按提交顺序记录批处理 ID，超出上限自动清理已完成旧记录防内存堆积
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -123,6 +124,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	defer conn.Close()
 
 	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 64*1024), 256*1024)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {
