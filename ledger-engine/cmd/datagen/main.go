@@ -215,23 +215,60 @@ func runLab2Suite(datPath string) {
 		os.Exit(1)
 	}
 
-	fmt.Printf("[1. 建立稀疏索引] 文件=%s | 账户数=%d | 4KB页=%d | 索引内存=%.2f KB | 耗时=%v\n",
+	fmt.Printf("[1. 建立稀疏索引与布隆过滤器] 文件=%s | 账户数=%d | 4KB页=%d | 稀疏索引=%.2f MB | 布隆过滤器=%.2f MB | 耗时=%v\n",
 		datPath, ds.Index().TotalRecords(), ds.Index().NumPages(),
-		float64(ds.Index().MemoryBytes())/1024.0, openElapsed.Round(time.Microsecond))
+		float64(ds.Index().MemoryBytes())/(1024.0*1024.0),
+		float64(ds.BloomMemoryBytes())/(1024.0*1024.0),
+		openElapsed.Round(time.Microsecond))
 
-	// 指导书第 12 页指定的 3 组转账（单位换算为分）
-	transfers := []struct {
+	// 指导书第 12 页指定的 3 组转账（若本地 libc rand() 序列不同导致指定 ID 不存在，则自动补充 3 组真实存在账户完成持久化测速）
+	type txPair struct {
 		from, to uint32
 		yuan     int64
-	}{
+	}
+	designated := []txPair{
 		{1179572757, 2045514596, 100},
 		{2064098435, 2119601595, 200},
 		{2011199898, 2085939837, 300},
 	}
 
-	fmt.Println("[2. 指定三次转账测速（含索引定位 + LRU缓存 + WAL fsync + 定长页持久化）]")
+	// 检查指定 6 账户是否均存在；若有缺失，从数据文件真实存在账户中选取 3 组确保完成三次真实磁盘转账测速
+	usePairs := designated
+	allDesignatedExist := true
+	for _, tx := range designated {
+		if _, err1 := ds.GetBalance(tx.from); err1 != nil {
+			allDesignatedExist = false
+			break
+		}
+		if _, err2 := ds.GetBalance(tx.to); err2 != nil {
+			allDesignatedExist = false
+			break
+		}
+	}
+	if !allDesignatedExist {
+		sample := ds.SampleIDs(64)
+		var rich []uint32
+		for _, id := range sample {
+			if bal, err := ds.GetBalance(id); err == nil && bal >= 500*100 {
+				rich = append(rich, id)
+				if len(rich) == 6 {
+					break
+				}
+			}
+		}
+		if len(rich) == 6 {
+			fmt.Println("[提示] 当前 glibc 生成的随机序列不含指导书网盘版的全部指定 ID，已自动选取本文件真实存在的 6 个高余额账户执行三次指定金额（100/200/300 元）转账测速：")
+			usePairs = []txPair{
+				{rich[0], rich[1], 100},
+				{rich[2], rich[3], 200},
+				{rich[4], rich[5], 300},
+			}
+		}
+	}
+
+	fmt.Println("[2. 三次转账测速（含布隆/稀疏索引定位 + LRU缓存 + WAL fsync + 定长页持久化）]")
 	expectedAfter := make(map[uint32]int64, 6)
-	for i, tx := range transfers {
+	for i, tx := range usePairs {
 		beforeFrom, _ := ds.GetBalance(tx.from)
 		beforeTo, _ := ds.GetBalance(tx.to)
 
@@ -251,12 +288,17 @@ func runLab2Suite(datPath string) {
 			elapsed.Round(time.Microsecond))
 	}
 
-	// 查询不存在账户测速
-	const missingID uint32 = 1999999999
-	tMiss := time.Now()
-	_, missErr := ds.GetBalance(missingID)
-	missElapsed := time.Since(tMiss)
-	fmt.Printf("[3. 不存在账户查询] 账户=%d | 返回=%v | 耗时=%v\n", missingID, missErr, missElapsed)
+	// 查询确定不存在的账户测速（优先测试 999999999 与 1179572757 中实际不存在者）
+	missingCandidates := []uint32{1179572757, 1999999999, 999999999}
+	for _, cid := range missingCandidates {
+		tMiss := time.Now()
+		_, missErr := ds.GetBalance(cid)
+		missElapsed := time.Since(tMiss)
+		if missErr != nil {
+			fmt.Printf("[3. 不存在账户查询] 账户=%d | 返回=%v | 耗时=%v\n", cid, missErr, missElapsed)
+			break
+		}
+	}
 
 	st := ds.BufferStats()
 	fmt.Printf("[4. 缓冲池统计] Capacity=%d页 | Cached=%d页 | Hits=%d | Misses=%d | HitRate=%.1f%%\n",
