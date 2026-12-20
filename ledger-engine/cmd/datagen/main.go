@@ -33,6 +33,7 @@ func main() {
 	compact := flag.Bool("compact", false, "将 -out CSV 文件执行 64 桶外部归并转换为定长二进制文件 -dat")
 	datPath := flag.String("dat", "data/accounts.dat", "归并输出的 16 字节定长数据文件路径")
 	buckets := flag.Int("buckets", 64, "外部归并分桶数量")
+	lookupID := flag.Uint("lookup", 0, "若指定 >0，使用稀疏索引 + LRU Buffer Pool 查询 -dat 中指定账户并测速")
 	flag.Parse()
 
 	wm := config.LoadWatermark("configs/watermark.local.json")
@@ -41,6 +42,10 @@ func main() {
 	fmt.Println("  ", wm.BannerLine())
 	fmt.Println("===============================================================")
 
+	if *lookupID > 0 {
+		runIndexedLookup(*datPath, uint32(*lookupID))
+		return
+	}
 	if *compact {
 		runCompact(*outPath, *datPath, *buckets)
 		return
@@ -139,4 +144,53 @@ func runCompact(csvPath, datPath string, buckets int) {
 	fmt.Printf("[归并完成] 输入CSV=%s (%d 行) -> 输出DAT=%s (%d 唯一账户, %.2f MB) | 分桶=%d | 耗时=%v\n",
 		csvPath, stats.InputRows, datPath, stats.UniqueAccounts,
 		float64(stats.OutputBytes)/(1024*1024), stats.Buckets, elapsed.Round(time.Millisecond))
+}
+
+func runIndexedLookup(datPath string, targetID uint32) {
+	f, err := os.Open(datPath)
+	if err != nil {
+		fmt.Printf("[打开失败] %v\n", err)
+		os.Exit(1)
+	}
+	defer f.Close()
+
+	tIdx := time.Now()
+	idx, err := storage.BuildSparseIndex(f)
+	idxElapsed := time.Since(tIdx)
+	if err != nil {
+		fmt.Printf("[建索引失败] %v\n", err)
+		os.Exit(1)
+	}
+	bp, err := storage.NewBufferPool(f, 4096)
+	if err != nil {
+		fmt.Printf("[初始化缓冲池失败] %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("[稀疏索引] 文件=%s | 总账户=%d | 总4KB页=%d | 索引内存=%.2f KB | 建索引耗时=%v\n",
+		datPath, idx.TotalRecords(), idx.NumPages(), float64(idx.MemoryBytes())/1024.0, idxElapsed.Round(time.Microsecond))
+
+	for round := 1; round <= 2; round++ {
+		t0 := time.Now()
+		p, ok := idx.LocatePage(targetID)
+		var found bool
+		var rec storage.Record
+		if ok {
+			rec, _, found, err = bp.GetRecord(p, targetID)
+			if err != nil {
+				fmt.Printf("[查询失败] %v\n", err)
+				os.Exit(1)
+			}
+		}
+		elapsed := time.Since(t0)
+		label := "首次冷查询(含磁盘ReadAt)"
+		if round == 2 {
+			label = "二次热查询(命中LRU缓冲池)"
+		}
+		fmt.Printf("[%s] 账户=%d | 存在=%v | 余额=%d.%02d 元 | 耗时=%v\n",
+			label, targetID, found, rec.BalanceCents/100, rec.BalanceCents%100, elapsed)
+	}
+
+	st := bp.Stats()
+	fmt.Printf("[缓冲池统计] Hits=%d | Misses=%d | HitRate=%.1f%%\n", st.Hits, st.Misses, st.HitRate()*100)
 }
