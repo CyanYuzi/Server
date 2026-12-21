@@ -19,6 +19,10 @@ data/
 # 课程文档与参考资料（仅本地保留，不上传仓库）
 *.pdf
 *.PDF
+*.doc
+*.docx
+*.zip
+submit_local/
 
 # IDE 与操作系统临时文件
 .idea/
